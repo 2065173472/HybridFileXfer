@@ -356,3 +356,132 @@ PC 端的编译 + jar 冒烟 + 自检由同一个 `build.yml` 的 `pc` 任务在
 用仓库里 vendor 的 `libs/annotations-24.0.1.jar`。两者结果相同，但前者多了个联网依赖，
 日后可统一为都用 `libs/`。
 
+---
+
+# 第五轮：重审 v3.0.5 的三次提交（2026-09-22）
+
+## 审查对象与结论
+
+对象：`2f67b3c`（5 处缺陷）→ `697eb49`（10 项，协议升 304）→ `487b2f7`（重审后 2×P1 + 2×P2）。
+
+结论：**单个修复的质量是好的** —— 每一条都对应真实缺陷（其中 `487b2f7` 的 P1-1 连「上一轮的修复本身是死代码」
+都查了出来），都带了反证（改回旧实现则自检退出码 1），并且文档/约束同步更新。
+问题在**横切一致性**：同类缺陷只修了写侧和一半的错误路径，发送侧与「在途块」被漏掉。
+
+## 本轮验证方式（与既往各轮同规格）
+
+- 全量 `javac` + `-v` 冒烟 + `WatermarkProbe`（场景 1–9）+ `BufferOomProbe`（2/2）全过；
+- `core/` 与 `nio/` 双端 `diff -r` 逐字节一致；`VERSION_CODE = 304`；
+- 新增一次性探针（跑完即删）实证下面两条，避免只靠读代码下结论。
+
+> 顺带更正：`487b2f7` 的提交信息写「WatermarkProbe（9 场景）」，实际当时 `test/WatermarkProbe.java` 里
+> 只有 `[场景1]`–`[场景8]` 共 8 个场景（场景 5 内含多条断言）。本次修好 P1/P2 后补了场景 9，现在才是 9 个。
+> 提交信息不必回改。
+
+## 新发现
+
+### P1 发送侧缓冲块回收不幂等且不清空队列 → 池内重复引用（`ReadFileCall.recycleAllBuffer()`）—— 已修
+
+`recycleAllBuffer()` 只做 `for (FileBlock fb : deque) recycleBuffer(fb.data)`，**既不判重也不清空 deque**，
+而它的两个调用者 `shutdownByWriteError()` / `shutdownByConnectionBreak()` 会被**每个** `SendFileCall` 的 catch 各调一次
+（`SendFileCall:76`）——多通道同时断开时必然调用多次。
+
+探针实证（反射注入 2 个块到 `ReadFileCall.deque`，连续调用两次 `shutdownByConnectionBreak()`）：
+
+```
+第 1 次：池内 2 项，去重后 2 项
+第 2 次：池内 4 项，去重后 2 项      ← 同一块内存入池两次
+```
+
+这与 `487b2f7` 已修的 `WriteFileCall.cancel()`（P2-1）**是同一个缺陷**，只是另一侧没修。
+后果在 Android 上最重：`NativeMemory.freeBuffer` 是裸 `free()`（`native-memory.cpp:26`），
+重复项会让 `HFXServer.disconnect()` / `DroidHFXClient.freeBuffers()` 对同一指针二次 `free`，
+即 `WriteFileCall` 注释里写的「native 双重释放」。未清空队列时残留块还会被别的发送线程 `takeBlock()` 取走，
+而它的缓冲块已经归还 → 两个分块共用一块内存。
+
+### P2 catch 里判空判错对象 → 标记块 NPE 顶掉原始异常（`SendFileCall`）—— 已修
+
+```java
+} catch (Exception e) {
+    if (fileBlock != null){ readFileCall.recycleBuffer(fileBlock.data); }   // ← 应该判 fileBlock.data
+```
+
+`END_POINT` / `INTERRUPT` / `READ_ERROR` / `WRITE_ERROR` 是 `ReadFileCall` 的共享静态实例，`data` 恒为 null。
+在写这些结束帧时 `channel.writeShort` 抛错（对端刚关连接，很常见），catch 里就会
+`buffers.add(null)` —— `LinkedBlockingDeque.add(null)` 抛 NPE（探针实证）。
+NPE 抛在 catch 里会**顶掉原始 IOException**，并且**让紧随其后的 `readFileCall.shutdownByConnectionBreak()` 不再执行**，
+其余发送通道收不到中断通知 → 传输挂死。
+
+注：`2f67b3c` 加的 `fileBlock = null` 本身是对的（防重复回收），只是判空条件选错了对象。
+同一个文件里 `WriteFileCall.cancel()` / `putBlock()` 用的都是 `data != null`，此处是唯一的例外。
+
+### P3 错误路径的「在途缓冲块」仍未回收 —— 未修
+
+- `ReadFileCall.readToDeque()`：块已 `buffers.take()` 取出后，`channel.read < 0`（源文件被截断）
+  或 `read` 抛 IOException 时直接 `throw`，该块不归还（`readToDeque` 的 `finally` 只关文件）；
+- `ReceiveFileCall.call()`：`getBuffer()` 取块后，`channel.read == -1`（EOFException）或读异常时不归还。
+
+与 `697eb49` #5、`487b2f7` P2-2 属同类，但那两处只修了写侧与发送侧。每次失败漏 1 块（Android 为 1MB native）。
+
+### P3 其他
+
+- `Utils.md5Hex` 注释写「每读完一块（1MB）回调一次」，实现是**每次 `read()` 返回**就回调；
+  遇小读法（慢速存储、非本地流）会退化成每几 KB 发一个心跳帧。 —— **已修**（只改注释）
+- `HFXClient.start()` 的 `switch` 没有 `default` —— `2f67b3c` 的提交信息已经指出这个风险
+  （帧错位后会一直按错误长度读下去），但没有落地修复。 —— 未修
+- `core/HFXService.java` 末行无换行（纯风格）。 —— 未修
+
+## 已确认无问题（人工核对，无自动化手段）
+
+- 客户端 `ctChannel.writeBoolean(requestChecksumOnTransfer)`（`HFXClient:144`）与服务端
+  `readBoolean()`（`HFXServer:172`）在握手流中的位置严格对称，两侧都在
+  `writeInt(fileSystem)` / `writeUTF(homeDir)` 之后 —— 满足约束 4。
+- 校验心跳的应答方侧已同时 `watchdog.touch()` + 发帧（`487b2f7` 的 P1-2 修得正确），
+  发起方的 `while (received < count)` + `path.isEmpty() → continue` 与之匹配。
+- `closeAcceptedConnections(List)` 显式传参确实修掉了局部变量遮蔽：
+  三个调用点都在 `this.connections = connections` 之前，读字段只会拿到 null。
+- `SendFileCall` 的 `fileBlock = null` 位置正确（在 `recycleBuffer` 之后），
+  确实消除了「同块重复回收」；`WriteFileCall` 的写失败归还 + 幂等 cancel + `deque.clear()` 三者自洽。
+
+## 本轮修复（同日下午，无协议变更）
+
+| 级别 | 改动 |
+|------|------|
+| P1 | `ReadFileCall.recycleAllBuffer()` 改为 `synchronized` + `buffersRecycled` 幂等标记 + 回收后 `deque.clear()`；字段声明加在 `fileIndex` 之后 |
+| P2 | `SendFileCall` catch 的判空改为 `fileBlock != null && fileBlock.data != null`；`ReadFileCall.recycleBuffer()` 补 null 守卫（文件夹块与各标记块的 `data` 恒为 null） |
+| P3 | `core/Utils.java` 的 `md5Hex` 注释改为「每次 `read()` 返回就回调」，并写明小读法会让心跳变密 |
+
+`core/` 三处改动（`ReadFileCall` / `SendFileCall` / `Utils`）已 `cp` 同步到 Android 侧，双端 `diff -r` 一致。
+
+### 反证（本轮新增场景 9）
+
+把「修复前」的 `ReadFileCall` 单独编译到一个独立输出目录、置于 classpath 前段遮蔽修复版后运行自检：
+
+```
+[场景9] 发送侧 shutdownByXxx 幂等：同一批块不得重复入池
+        FAIL：第二次 shutdown 不重复入池（实际 4）
+        FAIL：池内无重复引用（2 个实例 / 4 项）
+        FAIL：队列里不再残留带缓冲块的块（残留 2）
+        FAIL：归还 null data 不应抛异常，实际抛了 java.lang.NullPointerException
+4 项失败          退出码 1
+```
+
+换回修复版：场景 1–9 全过、退出码 0。
+
+拆开再验了一次，避免把「两道保险」说成「一道关键」：
+
+| 变体 | 结果 | 说明 |
+|------|------|------|
+| 同时去掉幂等标记与 `deque.clear()`（= 修复前的写法） | **4 条 FAIL，退出码 1** | 上面那份输出 |
+| 只去掉幂等标记，保留 `deque.clear()` | 全过，退出码 0 | **`deque.clear()` 才是防重复入池的关键那一半** |
+
+也就是说：幂等标记（`buffersRecycled`）在这里是**第二道保险**——没有它也不会重复入池，
+但没有它时，第二次 `shutdownByXxx` 会把上一轮加的标记块（`WRITE_ERROR` / `INTERRUPT`）连同队列一起清掉再重建，
+语义更脆、也更容易在日后调整调用顺序时踩雷。保留它成本为零，所以两条都留。
+
+## 仍未做
+
+3 条 P3（在途缓冲块回收、`HFXClient.start` 缺 `default`、`HFXService.java` 末行换行）
+按低影响保留，清单同步在 [`HANDOFF.md`](HANDOFF.md) 第五节。
+
+

@@ -15,6 +15,9 @@ keystore.jks
 *~
 *.bak
 
+# AI Agent 工作区（记忆、技能等本地数据，只在本机有效，不入库）
+.workbuddy/
+
 # 系统
 .DS_Store
 Thumbs.db

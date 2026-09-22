@@ -71,46 +71,54 @@ java -jar HybridFileXfer.jar -h
 HybridFileXfer/
 ├── HybridFileXfer-Android/     ← Android 端（App）
 │   ├── app/
-│   │   └── src/main/java/top/weixiansen574/hybridfilexfer/
-│   │       ├── droidcore/     ← Android 平台特化实现
-│   │       │   ├── HFXServer.java          ← 服务端（手机作为服务器）
-│   │       │   ├── DroidHFXClient.java     ← 客户端
-│   │       │   ├── DroidReadFileCall.java ← Android 文件读取
-│   │       │   └── DroidWriteFileCall.java← Android 文件写入
-│   │       ├── core/          ← 传输核心（跨平台抽象，两侧逐字节镜像）
-│   │       │   ├── HFXService.java         ← 传输编排（sendFiles / receiveFiles）
-│   │       │   ├── HFXClient.java          ← 客户端握手 + 控制循环
-│   │       │   ├── ReadFileCall.java       ← 文件读取 + 分块（断点处跳过）
-│   │       │   ├── WriteFileCall.java      ← 文件写入（排序 + 续写 + 水位线 + 每块存档）
-│   │       │   ├── SendFileCall.java       ← 发送线程
-│   │       │   ├── ReceiveFileCall.java    ← 接收线程
-│   │       │   ├── CheckpointManager.java  ← 检查点读写接口（平台层实现）
-│   │       │   ├── CheckpointEntry.java    ← 检查点记录（completedBytes）
-│   │       │   ├── FileSanitizer.java     ← 文件名清洗 + 传输路径去重
-│   │       │   ├── ReadWatchdog.java       ← 控制通道读超时（SO_TIMEOUT 对 NIO 无效）
-│   │       │   ├── ProgressSource.java     ← 进度源
-│   │       │   ├── SpeedMonitorThread.java ← 速度/进度上报
-│   │       │   ├── FileBlock.java          ← 1MB 分块数据结构
-│   │       │   ├── TransferConnection.java ← 单条传输通道
-│   │       │   ├── TransferIdentifiers.java← 块级协议常量
-│   │       │   ├── ControllerIdentifiers.java← 控制器协议常量
-│   │       │   ├── Utils.java              ← md5Hex 等
-│   │       │   ├── bean/                   ← Directory / RemoteFile / ServerNetInterface / TrafficInfo
-│   │       │   └── callback/               ← ClientCallBack / ConnectServerCallback / TransferFileCallback
-│   │       ├── tasks/         ← Android 后台任务封装
-│   │       ├── listadapter/   ← 文件列表 Adapter
-│   │       ├── ConfigDB.java  ← SQLite（书签、检查点存储）
-│   │       └── IOServiceImpl.java ← AIDL Service 实现
+│   │   └── src/main/java/top/weixiansen574/
+│   │       ├── hybridfilexfer/
+│   │       │   ├── droidcore/     ← Android 平台特化实现
+│   │       │   │   ├── HFXServer.java          ← 服务端（手机作为服务器）
+│   │       │   │   ├── DroidHFXClient.java     ← 客户端
+│   │       │   │   ├── DroidReadFileCall.java  ← Android 文件读取
+│   │       │   │   └── DroidWriteFileCall.java ← Android 文件写入
+│   │       │   ├── core/          ← 传输核心（跨平台抽象，两侧逐字节镜像）
+│   │       │   │   ├── HFXService.java          ← 传输编排（sendFiles / receiveFiles）
+│   │       │   │   ├── HFXClient.java           ← 客户端握手 + 控制循环
+│   │       │   │   ├── ReadFileCall.java        ← 文件读取 + 分块（断点处跳过）
+│   │       │   │   ├── WriteFileCall.java       ← 文件写入（排序 + 续写 + 水位线 + 每块存档）
+│   │       │   │   ├── SendFileCall.java        ← 发送线程
+│   │       │   │   ├── ReceiveFileCall.java     ← 接收线程
+│   │       │   │   ├── CheckpointManager.java   ← 检查点读写接口（平台层实现）
+│   │       │   │   ├── CheckpointEntry.java     ← 检查点记录（completedBytes）
+│   │       │   │   ├── FileSanitizer.java       ← 文件名清洗 + 传输路径去重
+│   │       │   │   ├── ReadWatchdog.java        ← 控制通道读超时（SO_TIMEOUT 对 NIO 无效）
+│   │       │   │   ├── ProgressSource.java      ← 进度源
+│   │       │   │   ├── SpeedMonitorThread.java  ← 速度/进度上报
+│   │       │   │   ├── FileBlock.java           ← 1MB 分块数据结构
+│   │       │   │   ├── TransferConnection.java  ← 单条传输通道
+│   │       │   │   ├── TransferIdentifiers.java ← 块级协议常量
+│   │       │   │   ├── ControllerIdentifiers.java ← 控制器协议常量
+│   │       │   │   ├── Utils.java               ← md5Hex 等
+│   │       │   │   ├── bean/                    ← Directory / RemoteFile / ServerNetInterface / TrafficInfo
+│   │       │   │   └── callback/                ← ClientCallBack / ConnectServerCallback / TransferFileCallback
+│   │       │   ├── aidl/          ← IIOService.aidl（跨进程文件接口，Android 平台层用）
+│   │       │   ├── bean/          ← Android 侧数据类
+│   │       │   ├── tasks/         ← Android 后台任务封装
+│   │       │   ├── listadapter/   ← 文件列表 Adapter
+│   │       │   ├── ConfigDB.java  ← SQLite（书签、检查点存储）
+│   │       │   └── IOServiceImpl.java ← AIDL Service 实现
+│   │       ├── async/             ← BackstageTask（Android 后台任务框架）
+│   │       └── nio/               ← NIO 基础设施（DataByteChannel 等；与 PC 端逐字节镜像）
 │   └── ...
 ├── HybridFileXfer-PC/         ← PC 端（Java 应用）
-│   ├── src/top/weixiansen574/hybridfilexfer/
-│   │   ├── jdkcore/           ← JDK 平台特化实现
-│   │   │   ├── JdkHFXClient.java
-│   │   │   ├── JdkReadFileCall.java
-│   │   │   ├── JdkWriteFileCall.java
-│   │   │   └── JdkCheckpointManager.java  ← 检查点存 JSON Lines（7 天清理）
-│   │   ├── core/              ← 传输核心（与 Android 共享抽象）
-│   │   └── Main.java          ← 入口 + 命令行解析
+│   ├── src/
+│   │   ├── META-INF/MANIFEST.MF ← 含 Main-Class（打 jar 必须引用，缺了 java -jar 启动即退）
+│   │   ├── top/weixiansen574/nio/   ← 与 Android 侧同路径文件逐字节镜像
+│   │   └── top/weixiansen574/hybridfilexfer/
+│   │       ├── jdkcore/       ← JDK 平台特化实现
+│   │       │   ├── JdkHFXClient.java
+│   │       │   ├── JdkReadFileCall.java
+│   │       │   ├── JdkWriteFileCall.java
+│   │       │   └── JdkCheckpointManager.java  ← 检查点存 JSON Lines（7 天清理）
+│   │       ├── core/          ← 传输核心（与 Android 共享抽象）
+│   │       └── Main.java      ← 入口 + 命令行解析
 │   ├── test/                  ← 无框架自检（WatermarkProbe / BufferOomProbe）
 │   ├── libs/                  ← vendor 的 annotations jar
 │   ├── out/                   ← 编译输出（已 gitignore）
@@ -192,6 +200,9 @@ PC 端为 IntelliJ IDEA 项目（`.iml`），源码在 `src/`，编译输出在 
 find src -name '*.java' > sources.txt
 javac -encoding UTF-8 -cp libs/annotations-24.0.1.jar -d out @sources.txt
 cp src/messages_*.properties out/
+
+# 冒烟（不想打 jar 时直接跑主类；主类必须写全限定名，写 `Main` 会 ClassNotFoundException）
+java -cp "libs/annotations-24.0.1.jar;out" top.weixiansen574.hybridfilexfer.Main -v
 
 # 打 jar（必须引用 src/META-INF/MANIFEST.MF，缺 Main-Class 会让 java -jar 启动即退）
 jar cvfm HybridFileXfer.jar src/META-INF/MANIFEST.MF -C out .
@@ -323,3 +334,13 @@ java -XX:MaxDirectMemorySize=16m -cp "libs/annotations-24.0.1.jar;.verify" Buffe
 11. **`WriteFileCall.cancel()` 必须保持幂等**：多通道中断时每个 `ReceiveFileCall` 都会调一次，
    写失败路径也会再调一次；不幂等会把队列里同一批缓冲块重复归还，池里出现重复引用后
    轻则下一次传输两个线程共用一块内存（数据错乱），重则 Android 侧 `freeBuffer` 二次 free。
+12. **发送侧的回收路径必须按同一条规则处理**（`ReadFileCall.recycleAllBuffer()`）：
+   它由 `shutdownByWriteError()` / `shutdownByConnectionBreak()` 调用，而后者会被**每个**
+   `SendFileCall` 的 catch 各调一次（多通道同时断开时必然多次），所以同样要 **幂等 + 回收后清空 deque**。
+   只遍历不清理会让第二次调用把同一批块重复入池（第五轮实证：池内 2 项→4 项而实际只有 2 块内存）；
+   残留块还会被别的发送线程 `takeBlock()` 取走，而它的缓冲块已经归还。
+   Android 侧 `NativeMemory.freeBuffer` 是**裸 `free()`**，重复项会在
+   `HFXServer.disconnect()` / `DroidHFXClient.freeBuffers()` 直接触发原生 double free。
+   同理，标记块（`END_POINT` / `INTERRUPT` / `READ_ERROR` / `WRITE_ERROR`，`data` 恒为 null）
+   归还缓冲池前必须判 `data != null`——`LinkedBlockingDeque.add(null)` 会抛 NPE，
+   而它抛在 catch 里会顶掉原始异常、并让后面的 `shutdownByConnectionBreak()` 静默不执行。

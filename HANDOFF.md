@@ -1,6 +1,6 @@
 # 交接说明 — 断点续传 / 进度显示 / MD5 校验 / 文件名清洗
 
-> 最后更新：2026-09-06（第三轮：剩余开放项已清理）
+> 最后更新：2026-09-22（第五轮：重审 v3.0.5 的三次代码提交）
 >
 > **本文件只记录「当前状态与下一步」。逐条问题清单与验证证据见 `CODE_REVIEW_FINDINGS.md`；
 > 改动约束见 `AGENTS.md` 的「后续改动必须遵守的约束」。**
@@ -40,9 +40,9 @@
 | PC 全量编译 + jar 冒烟（`java -jar -v`） | 本地 javac，且已由 `build.yml` 的 `pc` 任务在每次 push 上自动复查 |
 | `core/` 与 `nio/` 双端逐字节一致 | `diff -r`；同样已进 `build.yml` 的 `pc` 任务 |
 | Android `core/` 单独编译 | javac（免 SDK） |
-| 水位线、truncate、空文件、文件名清洗/去重、看门狗超时 | `HybridFileXfer-PC/test/WatermarkProbe.java` 6/6 通过；断言有效性的反证也做过；已进 `pc` 任务 |
+| 水位线、truncate、空文件、文件名清洗/去重、看门狗超时、心跳帧、mtime 守卫、cancel 幂等、发送侧 shutdown 幂等 | `HybridFileXfer-PC/test/WatermarkProbe.java` 场景 1–9 全过（退出码 0）；断言有效性的反证也做过；已进 `pc` 任务 |
 | 缓冲区块分配失败降级（#84） | `HybridFileXfer-PC/test/BufferOomProbe.java` 2/2 通过；反证：去掉 catch 后该探针以退出码 1 报出泄漏的 `OutOfMemoryError`；已进 `pc` 任务 |
-| `-x/--checksum` 参数解析与帮助文案 | `java -cp ... Main --checksum -h` |
+| `-x/--checksum` 参数解析与帮助文案 | `java -cp "libs/annotations-24.0.1.jar;out" top.weixiansen574.hybridfilexfer.Main --checksum -h`（**主类须写全限定名**，写 `Main` 会 `ClassNotFoundException`） |
 | `SO_TIMEOUT` 对 NIO 阻塞读无效、`close()` 可解除阻塞 | 两个独立探针实测 |
 | 握手字段对称性、协议版本门 | 人工核对（无自动化手段） |
 | Android 完整构建（含 `droidcore/`、CMake、R8、lintVital） | `build.yml` 的 `build` 任务，本次已通过 |
@@ -92,3 +92,35 @@
 
 - `HybridFileXfer-Android/app/build.gradle` 的 `versionName "3.0.0 - beta"` 仅为本地构建默认值，
   发版时由 `release.yml` 按 tag 覆盖。
+
+## 五、第五轮重审（2026-09-22）
+
+重审对象：`v3.0.5` 的三次代码提交（`2f67b3c` / `697eb49` / `487b2f7`）。
+**单个修复的质量是好的**（真问题、有反证、文档同步），但发现**横切一致性不足**——
+同类缺陷只修了写侧 / 一半的错误路径。证据见 `CODE_REVIEW_FINDINGS.md` 的「第五轮」。
+
+### 已修（本次，未发版，无协议变更）
+
+| 级别 | 问题 | 位置 | 修法 |
+|------|------|------|------|
+| P1 | 发送侧缓冲块回收**不幂等且不清空队列** → 池内重复引用 | `ReadFileCall.recycleAllBuffer()` | 加 `buffersRecycled` 幂等标记 + 回收后 `deque.clear()`（`synchronized`）|
+| P2 | catch 里判空判错对象 → 标记块/文件夹块触发 NPE，顶掉原始异常并跳过 `shutdownByConnectionBreak()` | `SendFileCall` catch | 判空改为 `fileBlock != null && fileBlock.data != null`；`ReadFileCall.recycleBuffer()` 也补了 null 守卫 |
+| P3 | `md5Hex` 注释与实现不符 | `core/Utils.java` | 注释改为「每次 `read()` 返回就回调」并说明小读法的后果（纯注释） |
+
+**反证（两轮实证）**：探针新增场景 9，把「修复前」的 `ReadFileCall` 单独编译后置于 classpath 前段遮蔽修复版 →
+自检以退出码 1 报出 4 条 FAIL（`第二次 shutdown 不重复入池（实际 4）`、
+`池内无重复引用（2 个实例 / 4 项）`、`队列里不再残留带缓冲块的块（残留 2）`、
+`归还 null data 不应抛异常，实际抛了 NullPointerException`）；换回修复版后场景 1–9 全过、退出码 0。
+
+### 仍未修（P3，低影响，留待日后）
+
+| 问题 | 位置 | 备注 |
+|------|------|------|
+| 错误路径的「在途缓冲块」不回收 | `ReadFileCall.readToDeque()`（`channel.read` 抛错 / 源文件被截断）、`ReceiveFileCall.call()`（EOF/IOException） | 与 `697eb49` #5、`487b2f7` P2-2 同类，但只修了写侧与发送侧。每次失败漏 1 块（Android 为 1MB native） |
+| 客户端控制循环 `switch` 无 `default` | `HFXClient.start()` | `2f67b3c` 的提交信息已指出（帧错位后按错误长度一直读下去），未落地；补 `default: throw new IOException(...)` 成本极低 |
+| `HFXService.java` 末行无换行 | `core/HFXService.java` | 纯风格 |
+
+**已确认无问题**（人工核对，无自动化手段）：客户端 `writeBoolean(requestChecksumOnTransfer)` 与服务端
+`readBoolean()` 在握手流中的位置严格对称（都在 `writeInt(fileSystem)` / `writeUTF(homeDir)` 之后）；
+校验心跳的「应答方 `touch()` + 发帧」两侧已一致；`closeAcceptedConnections(accepted)` 显式传参确实修掉了
+局部变量遮蔽（三个调用点都在 `this.connections` 赋值之前）。
