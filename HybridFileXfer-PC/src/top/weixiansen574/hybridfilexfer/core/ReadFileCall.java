@@ -29,6 +29,8 @@ public abstract class ReadFileCall implements Callable<Void>, ProgressSource {
     private final Map<String, Long> checkpoints;
     private final AtomicLong completedBytes = new AtomicLong(0);
     private int fileIndex = -1;
+    /** 待发队列的缓冲块是否已回收（{@link #recycleAllBuffer()} 的幂等标记，多通道同时断开会被调多次） */
+    private boolean buffersRecycled = false;
     /** 递归展开后的完整待传清单（含子目录内容）。由 HFXService 在握手前设置，避免重复遍历文件系统 */
     private List<RemoteFile> expandedFiles;
     /**
@@ -204,7 +206,11 @@ public abstract class ReadFileCall implements Callable<Void>, ProgressSource {
     }
 
     public void recycleBuffer(ByteBuffer buffer) {
-        buffers.add(buffer);
+        //null 表示「这个块没占缓冲池」（文件夹块与 END_POINT 等标记块，data 恒为 null）。
+        //LinkedBlockingDeque 不接受 null（add 直接抛 NPE），放进去也会让池里出现空洞
+        if (buffer != null) {
+            buffers.add(buffer);
+        }
     }
 
     public FileBlock takeBlock() throws InterruptedException {
@@ -227,12 +233,30 @@ public abstract class ReadFileCall implements Callable<Void>, ProgressSource {
         }
     }
 
-    private void recycleAllBuffer() {
+    /**
+     * 回收待发队列里所有尚未被发送线程取走的缓冲块。
+     * <p><b>必须幂等 + 回收后清空队列</b>：本方法由 {@link #shutdownByWriteError()} /
+     * {@link #shutdownByConnectionBreak()} 调用，而后者会被**每个** {@code SendFileCall} 的 catch
+     * 各调一次——多通道同时断开时必然调用多次。只遍历不清理，第二次就会把同一批块重复归还：
+     * 池里出现重复引用后，下一次传输可能把同一块内存同时交给两个分块使用（数据错乱），
+     * Android 侧 {@code NativeMemory.freeBuffer} 是裸 {@code free()}，
+     * 重复项还会让 {@code HFXServer.disconnect()} / {@code DroidHFXClient.freeBuffers()} 触发原生 double free。</p>
+     * <p>清空队列同样必要：残留块会被发送线程再 {@code takeBlock()} 取走一次，
+     * 而它的缓冲块已经归还（可能已被别的线程复用）→ 两个分块共用一块内存。</p>
+     */
+    private synchronized void recycleAllBuffer() {
+        //幂等：已在第一次调用里回收过了，重复调用不得再入池
+        if (buffersRecycled) {
+            return;
+        }
+        buffersRecycled = true;
         for (FileBlock fileBlock : deque) {
             if (fileBlock.data != null) {
                 recycleBuffer(fileBlock.data);
             }
         }
+        //连同标记块（data 为 null）一起清掉：调用方紧接着会用 addFirst 补上自己那种标记
+        deque.clear();
     }
 
     protected abstract boolean fileExists(String path) throws Exception;

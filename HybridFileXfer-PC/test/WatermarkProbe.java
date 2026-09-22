@@ -19,17 +19,20 @@
  *   <li>文件名清洗（非法字符 / 尾部点空格 / Windows 保留设备名 / 超长段）与传输路径去重；</li>
  *   <li>校验交换的读超时看门狗（对端卡死时能解除阻塞，有进展时不误杀）；</li>
  *   <li>校验应答的空路径心跳帧（协议 304）与 md5 报活回调；</li>
- *   <li>检查点 mtime 守卫（目标文件在记录之后被改过则作废）与 cancel() 后的缓冲块回收。</li>
+ *   <li>检查点 mtime 守卫（目标文件在记录之后被改过则作废）与 cancel() 后的缓冲块回收；</li>
+ *   <li>发送侧 shutdownByXxx 的缓冲块回收必须幂等（多通道同时断开时会被调多次，不得重复入池）。</li>
  * </ol>
  */
 import top.weixiansen574.hybridfilexfer.core.CheckpointEntry;
 import top.weixiansen574.hybridfilexfer.core.CheckpointManager;
 import top.weixiansen574.hybridfilexfer.core.FileBlock;
 import top.weixiansen574.hybridfilexfer.core.FileSanitizer;
+import top.weixiansen574.hybridfilexfer.core.ReadFileCall;
 import top.weixiansen574.hybridfilexfer.core.ReadWatchdog;
 import top.weixiansen574.hybridfilexfer.core.WriteFileCall;
 import top.weixiansen574.hybridfilexfer.core.bean.Directory;
 import top.weixiansen574.hybridfilexfer.core.bean.RemoteFile;
+import top.weixiansen574.hybridfilexfer.jdkcore.JdkReadFileCall;
 import top.weixiansen574.hybridfilexfer.jdkcore.JdkWriteFileCall;
 import top.weixiansen574.nio.DataByteChannel;
 
@@ -40,8 +43,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -109,6 +115,13 @@ public class WatermarkProbe {
         LinkedBlockingDeque<ByteBuffer> d = new LinkedBlockingDeque<>();
         for (int i = 0; i < n; i++) d.add(ByteBuffer.allocate(MB));
         return d;
+    }
+
+    /** 池内不同 ByteBuffer 实例的个数：出现重复引用时它会小于池的大小 */
+    static int distinctCount(LinkedBlockingDeque<ByteBuffer> p) {
+        Set<ByteBuffer> set = Collections.newSetFromMap(new IdentityHashMap<ByteBuffer, Boolean>());
+        for (ByteBuffer b : p) set.add(b);
+        return set.size();
     }
 
     public static void main(String[] args) throws Exception {
@@ -451,6 +464,53 @@ public class WatermarkProbe {
             checkTrue("cancel() 后队列已清空（取不到残留块）", w9.tryTakeBlockInternal() == null);
             w9.cancel();
             checkTrue("cancel() 幂等：重复调用不再重复入池", pool9.size() == afterFirstCancel);
+        }
+
+        // ===== 场景 9：发送侧 shutdownByXxx 的缓冲块回收必须幂等 =====
+        {
+            System.out.println("[场景9] 发送侧 shutdownByXxx 幂等：同一批块不得重复入池");
+            LinkedBlockingDeque<ByteBuffer> poolS = new LinkedBlockingDeque<>();
+            JdkReadFileCall reader = new JdkReadFileCall(poolS, new ArrayList<>(),
+                    null, null, 2, new HashMap<String, Long>());
+            ByteBuffer sb1 = ByteBuffer.allocate(MB);
+            ByteBuffer sb2 = ByteBuffer.allocate(MB);
+            //模拟「读线程已产出 2 块、发送线程尚未取走」的状态（deque 是私有的，只能反射注入）
+            java.lang.reflect.Field dequeField = ReadFileCall.class.getDeclaredField("deque");
+            dequeField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            LinkedBlockingDeque<FileBlock> pending = (LinkedBlockingDeque<FileBlock>) dequeField.get(reader);
+            String sp = new File(dir, "shutdown.bin").getPath();
+            pending.add(new FileBlock(true, 0, sp, 0, 2L * MB, 0, sb1));
+            pending.add(new FileBlock(true, 0, sp, 0, 2L * MB, 1, sb2));
+
+            //多通道同时断开时，每个 SendFileCall 的 catch 都会调一次
+            reader.shutdownByConnectionBreak();
+            int afterFirst = poolS.size();
+            reader.shutdownByConnectionBreak();
+            int afterSecond = poolS.size();
+            checkTrue("第一次 shutdown 归还队列里的 2 块（实际 " + afterFirst + "）", afterFirst == 2);
+            //真正的断言：第二次不得重复入池。旧实现只遍历不清空，池里会变成 4 项而只有 2 块内存
+            checkTrue("第二次 shutdown 不重复入池（实际 " + afterSecond + "）", afterSecond == 2);
+            checkTrue("池内无重复引用（" + distinctCount(poolS) + " 个实例 / " + afterSecond + " 项）",
+                    distinctCount(poolS) == afterSecond);
+
+            //队列必须清空：残留块会被发送线程再 takeBlock() 取走一次，而它的缓冲块已经归还
+            int leftover = 0;
+            for (FileBlock fb : pending) if (fb.data != null) leftover++;
+            checkTrue("队列里不再残留带缓冲块的块（残留 " + leftover + "）", leftover == 0);
+            //但不能把中断标记一起清掉：发送线程要靠它才会退出
+            checkTrue("中断标记仍保留（发送线程靠它退出）", !pending.isEmpty());
+
+            //标记块/文件夹块的 data 恒为 null：归还前必须判空，否则缓冲池里会塞进 null
+            //（LinkedBlockingDeque.add(null) 直接抛 NPE，抛在 catch 里会顶掉原始异常）
+            int beforeNull = poolS.size();
+            try {
+                reader.recycleBuffer(ReadFileCall.END_POINT.data);
+                checkTrue("归还 null data（标记块/文件夹块）不抛 NPE 且不污染缓冲池（" + poolS.size() + "）",
+                        poolS.size() == beforeNull);
+            } catch (Exception e) {
+                checkTrue("归还 null data 不应抛异常，实际抛了 " + e, false);
+            }
         }
 
         System.out.println();

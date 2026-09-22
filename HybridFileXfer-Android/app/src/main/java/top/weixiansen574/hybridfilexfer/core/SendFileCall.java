@@ -69,7 +69,11 @@ public class SendFileCall implements Callable<Void> {
             }
         } catch (Exception e) {
             //若发生异常，通知其他传输通道，停止传输
-            if (fileBlock != null){
+            //必须判 data 而不是判 fileBlock：文件夹块、END_POINT/INTERRUPT/READ_ERROR/WRITE_ERROR
+            //这些标记块的 data 恒为 null，交给 recycleBuffer 会往缓冲池里塞 null（NPE）。
+            //NPE 抛在 catch 里会顶掉原始异常，并让下面的 shutdownByConnectionBreak() 静默不执行，
+            //其余发送通道收不到中断通知 → 传输挂死
+            if (fileBlock != null && fileBlock.data != null){
                 //回收文件分块的ByteBuffer，否则导致这个Buffer免费了
                 readFileCall.recycleBuffer(fileBlock.data);
             }

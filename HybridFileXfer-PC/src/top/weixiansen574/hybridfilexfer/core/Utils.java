@@ -120,9 +120,10 @@ public class Utils {
     /**
      * 计算输入流的 MD5（小写十六进制）。流由调用方负责关闭。
      *
-     * @param onProgress 每读完一块（1MB）回调一次，可为 null。
-     *                   用于给控制通道看门狗「报活」：单个大文件算 MD5 可能远超超时阈值，
-     *                   不报活会被对端当成卡死并关掉通道。
+     * @param onProgress <b>每次 {@code read()} 返回</b>就回调一次，可为 null。注意不是「每读满 1MB」：
+     *                   {@code InputStream.read(byte[])} 不保证读满请求长度，慢速存储/非本地流上会
+     *                   退化成几 KB 一次，心跳帧密度随之放大。用于给控制通道看门狗「报活」：
+     *                   单个大文件算 MD5 可能远超超时阈值，不报活会被对端当成卡死并关掉通道。
      * @return 32 位小写十六进制 md5；计算失败时返回 null
      */
     public static String md5Hex(InputStream in, Runnable onProgress) {
