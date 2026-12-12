@@ -5,6 +5,9 @@ plugins {
 android {
     namespace 'top.weixiansen574.hybridfilexfer'
     compileSdk 34
+    // r27+ 的 clang 才会默认按 16KB 页对齐链接；低于此版本编出的 .so
+    // 在 Android 15+ 的 16KB 页设备上会被判定「LOAD 段未对齐」
+    ndkVersion "27.3.13750724"
 
     defaultConfig {
         //applicationId "com.antutu.ABenchMark" //改成此包名提升传输速度😆
@@ -22,6 +25,8 @@ android {
     externalNativeBuild {
         cmake {
             path "src/main/cpp/CMakeLists.txt" // 指定 CMakeLists.txt 位置
+            // 强制按 16KB 页边界对齐 .so 的 LOAD 段（Android 15+ 的要求）
+            arguments "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
         }
     }
 
