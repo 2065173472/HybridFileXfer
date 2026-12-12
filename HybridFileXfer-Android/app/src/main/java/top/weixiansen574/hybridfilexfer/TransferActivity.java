@@ -437,8 +437,10 @@ public class TransferActivity extends AppCompatActivity {
                 //对端控制循环（HFXClient.start 的 switch 没有 default 分支）会把帧读错位并永久卡住。
                 //刷新推迟到校验结束（onFileChecksumComplete）。
             } else {
-                //传输完成后的可选项：MD5 文件校验
-                transferDialog.enableVerify(v -> verify());
+                //传输完成：放开取消（返回键/点外部可关闭），主按钮保持「完成」且可点关闭
+                transferDialog.setCancelableOnComplete();
+                transferDialog.setButton(context.getString(R.string.complete),
+                        (v) -> transferDialog.dismiss());
                 //此时控制通道空闲，刷新远端列表是安全的（上传时 adapter 是 PC 文件列表）
                 adapter.refresh();
             }
@@ -476,7 +478,9 @@ public class TransferActivity extends AppCompatActivity {
                         .setPositiveButton(R.string.ok, null)
                         .show();
             }
-            transferDialog.setButton(context.getString(R.string.complete), null);
+            transferDialog.setCancelableOnComplete();
+            transferDialog.setButton(context.getString(R.string.complete),
+                    (v) -> transferDialog.dismiss());
             //校验结束，控制通道已空闲：把 onComplete 里推迟的远端列表刷新补上
             adapter.refresh();
         }
@@ -484,6 +488,7 @@ public class TransferActivity extends AppCompatActivity {
         @Override
         public void onIncomplete() {
             Toast.makeText(context, R.string.chuan_shu_shi_fa_sheng_yi_chang, Toast.LENGTH_LONG).show();
+            transferDialog.setCancelableOnComplete();
             transferDialog.setCloseBtnEnable(true);
             transferDialog.setButton(context.getString(R.string.exit), v -> context.finish());
             context.setResult(MainActivity.RESULT_CODE_SERVER_DISCONNECT);

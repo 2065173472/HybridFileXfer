@@ -65,7 +65,11 @@ public class TransferDialog {
                 .setTitle(isUpload ? context.getString(R.string.uploading_speed_zero) :
                         context.getString(R.string.downloading_speed_zero))
                 .setView(dialogView)
-                .setPositiveButton(R.string.complete, null)
+                //按钮点击真正关闭对话框：原实现传 null 监听器，配合 setCancelable(false)
+                //会让对话框在传输完成后完全无法关闭（只能强杀应用）
+                .setPositiveButton(R.string.complete,
+                        (d, which) -> d.dismiss())
+                //传输进行中禁止误触关闭；完成后由 setCancelableOnComplete() 放开
                 .setCancelable(false)
                 .show();
         dialog.getButton(DialogInterface.BUTTON_POSITIVE).setEnabled(false);
@@ -134,6 +138,14 @@ public class TransferDialog {
 
     public void setCloseBtnEnable(boolean enable) {
         dialog.getButton(DialogInterface.BUTTON_POSITIVE).setEnabled(enable);
+    }
+
+    /**
+     * 传输结束后放开取消能力：允许返回键 / 点击外部关闭对话框。
+     * <p>原实现全程 setCancelable(false)，传输完成后对话框没有任何可关闭的途径。</p>
+     */
+    public void setCancelableOnComplete() {
+        dialog.setCancelable(true);
     }
 
     public void setButton(String text, View.OnClickListener onClickListener) {
