@@ -15,6 +15,10 @@ public class ReceiveFileCall implements Callable<Void> {
     private final TransferFileCallback callback;
     private final TransferConnection connection;
     private final String iName;
+    /** 数据通道停滞看门狗：长时间收不到任何数据就关掉本通道，避免永久阻塞 */
+    private final ReadWatchdog watchdog;
+    /** 数据通道停滞判定阈值：传输中正常不会这么久没有字节到达 */
+    private static final long STALL_TIMEOUT_MS = 60_000;
 
     public ReceiveFileCall(int tIndex, TransferConnection connection,WriteFileCall writeFileCall,TransferFileCallback callback) {
         this.writeFileCall = writeFileCall;
@@ -24,7 +28,8 @@ public class ReceiveFileCall implements Callable<Void> {
         this.callback = callback;
         iName = connection.iName;
         connection.resetTotalTrafficInfo();
-        //this.dis = dataInputStream;
+        //单通道停滞看门狗：通道卡死时能主动关闭并退出，让其余通道继续
+        this.watchdog = new ReadWatchdog(channel, STALL_TIMEOUT_MS);
     }
 
     @Override
@@ -33,6 +38,8 @@ public class ReceiveFileCall implements Callable<Void> {
         try {
             while (true) {
                 short header = channel.readShort();
+                //收到数据即视为有进展，重置停滞计时
+                watchdog.touch();
                 switch (header) {
                     case TransferIdentifiers.FOLDER: {
                         int fileIndex = channel.readInt();
@@ -106,6 +113,8 @@ public class ReceiveFileCall implements Callable<Void> {
                     TransferFileCallback.ERROR_TYPE_EXCEPTION,e.toString());
             //其余通道仍在接收时静默退出；全部通道结束时写线程会把剩余块落完并正常收尾
             return null;
+        } finally {
+            watchdog.cancel();
         }
     }
 }

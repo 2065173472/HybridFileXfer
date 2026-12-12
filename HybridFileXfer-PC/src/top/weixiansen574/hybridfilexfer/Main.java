@@ -198,7 +198,7 @@ public class Main {
     };
 
     /** 本补丁的构建标识，用于一眼确认是否已替换成 DaJi 版本 */
-    public static final String DAJI_BUILD_ID = "DaJi-2026.12.12-B";
+    public static final String DAJI_BUILD_ID = "DaJi-2026.12.12-C";
 
     /** 每次启动都打印的版本横幅，避免与旧 jar 混淆 */
     private static void printBuildBanner() {

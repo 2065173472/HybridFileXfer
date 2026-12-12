@@ -22,6 +22,16 @@ public abstract class HFXClient extends HFXService {
     protected final int serverPort;
     protected final String homeDir;
     protected boolean isRun = true;
+    /** 单条通道连接重试次数 */
+    private static final int CONNECT_RETRY_TIMES = 3;
+    /** 单条通道连接重试间隔 */
+    private static final long CONNECT_RETRY_DELAY_MS = 400;
+    /** 控制通道断开后的最大自动重连次数 */
+    private static final int RECONNECT_MAX_TIMES = 5;
+    /** 控制通道重连初始等待（指数退避） */
+    private static final long RECONNECT_BASE_DELAY_MS = 500;
+    /** 重连退避上限 */
+    private static final long RECONNECT_MAX_DELAY_MS = 5000;
     protected ClientCallBack callBack;
 
     public HFXClient(String serverControllerAddress, int serverPort,String homeDir) {
@@ -111,26 +121,52 @@ public abstract class HFXClient extends HFXService {
                 socket.close();
                 return false;
             }*/
-            try {
-                if (bindAddress == null) {
-                    socketChannel = SocketChannel.open(new InetSocketAddress(inetAddress, serverPort));
-                } else {
-                    socketChannel = SocketChannel.open();
-                    socketChannel.bind(new InetSocketAddress(bindAddress, 0));
-                    socketChannel.connect(new InetSocketAddress(inetAddress, serverPort));
+            //单通道连接带重试：WiFi 抖动/瞬时空闲被回收时重试几次通常就能连上
+            IOException lastError = null;
+            boolean connected = false;
+            for (int attempt = 1; attempt <= CONNECT_RETRY_TIMES && !connected; attempt++) {
+                try {
+                    if (bindAddress == null) {
+                        socketChannel = SocketChannel.open(new InetSocketAddress(inetAddress, serverPort));
+                    } else {
+                        socketChannel = SocketChannel.open();
+                        socketChannel.bind(new InetSocketAddress(bindAddress, 0));
+                        socketChannel.connect(new InetSocketAddress(inetAddress, serverPort));
+                    }
+                    tuneSocket(socketChannel);
+                    connections.add(new TransferConnection(name, new DataByteChannel(socketChannel)));
+                    connected = true;
+                } catch (IOException e) {
+                    lastError = e;
+                    if (attempt < CONNECT_RETRY_TIMES) {
+                        try {
+                            Thread.sleep(CONNECT_RETRY_DELAY_MS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
                 }
-                tuneSocket(socketChannel);
-                connections.add(new TransferConnection(name, new DataByteChannel(socketChannel)));
-            } catch (IOException e) {
-                callback.onConnectTransferChannelFailed(name,inetAddress, e);
+            }
+            if (!connected) {
+                //不再一条连不上就整单放弃：把这条标记为不可用，让其余通道继续。
+                //只有一个可用通道都没有时才真正失败（全部连不上时才算失败）
+                callback.onConnectTransferChannelFailed(name, inetAddress, lastError);
                 ctChannel.writeBoolean(false);
                 ctChannel.writeUTF(name);
-                ctChannel.close();
-                return false;
+                //继续处理下一条通道，不 return
+                continue;
             }
             ctChannel.writeBoolean(true);
             ctChannel.writeUTF(name);
             ctChannel.readBoolean();
+        }
+
+        //一条通道都没连上才算失败；只要有一条可用，传输照常进行（单通道也能跑）
+        if (connections.isEmpty()) {
+            callback.onConnectControlFailed();
+            ctChannel.close();
+            return false;
         }
         //初始化缓冲区块
         int bufferCount = ctChannel.readInt();
@@ -178,11 +214,156 @@ public abstract class HFXClient extends HFXService {
 
     public abstract long getAvailableMemoryMB();
 
+    /**
+     * 控制通道断开后的自动重连：重建控制通道与全部数据通道。
+     * <p>不复用 {@link #connect} 的前置握手流程（版本协商、设备标识互换）之外的状态，
+     * 但保留本端的检查点表——续传靠它，重连后下一次传输会自动从断点继续，
+     * 不需要用户退出应用重新来过。</p>
+     *
+     * @return true 表示重连成功
+     */
+    protected boolean reconnect() {
+        //先关掉可能残留的旧连接，避免 fd 泄漏
+        try {
+            if (ctChannel != null) {
+                ctChannel.close();
+            }
+        } catch (Exception ignored) {
+        }
+        if (connections != null) {
+            for (TransferConnection connection : connections) {
+                try {
+                    connection.close();
+                } catch (Exception ignored) {
+                }
+            }
+            connections.clear();
+        }
+        try {
+            //重建控制通道
+            SocketChannel ctSocket = SocketChannel.open(
+                    new InetSocketAddress(serverControllerAddress, serverPort));
+            tuneSocket(ctSocket);
+            ctChannel = new DataByteChannel(ctSocket);
+            ctChannel.write(CLIENT_HEADER.getBytes(StandardCharsets.UTF_8));
+            ctChannel.writeInt(VERSION_CODE);
+            if (!ctChannel.readBoolean()) {
+                int remote = ctChannel.readInt();
+                System.err.println("重连时协议版本不一致：本端 " + VERSION_CODE + "，对端 " + remote);
+                ctChannel.close();
+                return false;
+            }
+            ctChannel.writeUTF(deviceId());
+            peerId = ctChannel.readUTF();
+
+            //重建数据通道（与 connect 相同的读取顺序）
+            int ipCount = ctChannel.readInt();
+            String[] names = new String[ipCount];
+            InetAddress[] addresses = new InetAddress[ipCount];
+            InetAddress[] bindAddresses = new InetAddress[ipCount];
+            for (int i = 0; i < ipCount; i++) {
+                String name = ctChannel.readUTF();
+                byte[] address = new byte[ctChannel.readByte()];
+                ctChannel.readFully(address);
+                InetAddress inetAddress = InetAddress.getByAddress(address);
+                byte l46 = ctChannel.readByte();
+                InetAddress bindAddress = null;
+                if (l46 != 0) {
+                    byte[] bAddress = new byte[l46];
+                    ctChannel.readFully(bAddress);
+                    bindAddress = InetAddress.getByAddress(bAddress);
+                }
+                names[i] = name;
+                addresses[i] = inetAddress;
+                bindAddresses[i] = bindAddress;
+            }
+            for (int i = 0; i < ipCount; i++) {
+                boolean connected = false;
+                IOException lastError = null;
+                for (int attempt = 1; attempt <= CONNECT_RETRY_TIMES && !connected; attempt++) {
+                    try {
+                        SocketChannel sc;
+                        if (bindAddresses[i] == null) {
+                            sc = SocketChannel.open(
+                                    new InetSocketAddress(addresses[i], serverPort));
+                        } else {
+                            sc = SocketChannel.open();
+                            sc.bind(new InetSocketAddress(bindAddresses[i], 0));
+                            sc.connect(new InetSocketAddress(addresses[i], serverPort));
+                        }
+                        tuneSocket(sc);
+                        connections.add(new TransferConnection(names[i], new DataByteChannel(sc)));
+                        connected = true;
+                    } catch (IOException e) {
+                        lastError = e;
+                        if (attempt < CONNECT_RETRY_TIMES) {
+                            try {
+                                Thread.sleep(CONNECT_RETRY_DELAY_MS);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                break;
+                            }
+                        }
+                    }
+                }
+                ctChannel.writeBoolean(connected);
+                ctChannel.writeUTF(names[i]);
+                if (!connected) {
+                    System.err.println("重连时通道 " + names[i] + " 不可用，已跳过：" + lastError);
+                    continue;
+                }
+                ctChannel.readBoolean();
+            }
+            if (connections.isEmpty()) {
+                System.err.println("重连失败：没有任何可用通道");
+                ctChannel.close();
+                return false;
+            }
+            ctChannel.writeBoolean(requestChecksumOnTransfer);
+            return true;
+        } catch (Exception e) {
+            System.err.println("重连异常：" + e);
+            return false;
+        }
+    }
+
     public void start(ClientCallBack transferFileCallback) throws Exception {
         this.callBack = transferFileCallback;
+        int reconnectAttempt = 0;
         //LOOP
         while (isRun) {
-            short id = ctChannel.readShort();
+            short id;
+            try {
+                id = ctChannel.readShort();
+                //读到数据说明链路健康，重置重连计数
+                reconnectAttempt = 0;
+            } catch (IOException e) {
+                if (!isRun) {
+                    break;
+                }
+                //控制通道断开：自动重连，而不是把异常抛出去让整个客户端退出。
+                //文件数据已按检查点落盘，重连后下一次传输会从断点续传，不需要用户退出去重来。
+                if (reconnectAttempt >= RECONNECT_MAX_TIMES) {
+                    System.err.println("控制通道重连失败次数已达上限（" + RECONNECT_MAX_TIMES + "），退出");
+                    throw e;
+                }
+                reconnectAttempt++;
+                long delay = Math.min(RECONNECT_MAX_DELAY_MS,
+                        RECONNECT_BASE_DELAY_MS * (1L << Math.min(reconnectAttempt - 1, 5)));
+                System.err.println("控制通道已断开，第 " + reconnectAttempt + " 次重连，"
+                        + delay + "ms 后重试…");
+                try {
+                    Thread.sleep(delay);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                if (!reconnect()) {
+                    continue;   // 下一轮继续尝试
+                }
+                System.err.println("控制通道重连成功，继续");
+                continue;
+            }
             switch (id) {
                 case ControllerIdentifiers.LIST_FILES:
                     handleListFiles();
