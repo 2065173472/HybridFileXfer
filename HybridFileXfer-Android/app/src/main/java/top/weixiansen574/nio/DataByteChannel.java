@@ -10,10 +10,26 @@ import java.nio.charset.StandardCharsets;
 
 public class DataByteChannel implements ByteChannel, DataInput, DataOutput {
     private final ByteChannel origin;
-    private final ByteBuffer buffer = ByteBuffer.allocate(8);
+    /**
+     * 读写各用一个缓冲。
+     * <p>原实现共用同一个 8 字节 buffer：同一条连接上读写并发时（控制通道必然如此），
+     * 读线程的 buffer.clear() 会清掉写线程刚填好的帧，反之亦然，拼出错位的帧 →
+     * 对端读到错误的长度字段后抛异常断开，表现为「莫名其妙断开」。</p>
+     */
+    private final ByteBuffer readBuffer = ByteBuffer.allocate(8);
+    private final ByteBuffer writeBuffer = ByteBuffer.allocate(8);
 
     public DataByteChannel(ByteChannel origin) {
         this.origin = origin;
+    }
+
+    /** 循环写尽：SocketChannel.write 不保证一次写完，头部字段（short/int/long）走的是这条路径，必须写满 */
+    private void writeFully(ByteBuffer src) throws IOException {
+        while (src.hasRemaining()) {
+            if (origin.write(src) <= 0) {
+                throw new IOException("write returned <= 0");
+            }
+        }
     }
 
     @Override
@@ -66,11 +82,11 @@ public class DataByteChannel implements ByteChannel, DataInput, DataOutput {
     }
 
     @Override
-    public byte readByte() throws IOException {
-        buffer.clear().limit(1);
-        readFully(buffer);
-        buffer.flip();
-        return buffer.get();
+    public synchronized byte readByte() throws IOException {
+        readBuffer.clear().limit(1);
+        readFully(readBuffer);
+        readBuffer.flip();
+        return readBuffer.get();
     }
 
     @Override
@@ -79,11 +95,11 @@ public class DataByteChannel implements ByteChannel, DataInput, DataOutput {
     }
 
     @Override
-    public short readShort() throws IOException {
-        buffer.clear().limit(2);
-        readFully(buffer);
-        buffer.flip();
-        return buffer.getShort();
+    public synchronized short readShort() throws IOException {
+        readBuffer.clear().limit(2);
+        readFully(readBuffer);
+        readBuffer.flip();
+        return readBuffer.getShort();
     }
 
     @Override
@@ -97,19 +113,19 @@ public class DataByteChannel implements ByteChannel, DataInput, DataOutput {
     }
 
     @Override
-    public int readInt() throws IOException {
-        buffer.clear().limit(4);
-        readFully(buffer);
-        buffer.flip();
-        return buffer.getInt();
+    public synchronized int readInt() throws IOException {
+        readBuffer.clear().limit(4);
+        readFully(readBuffer);
+        readBuffer.flip();
+        return readBuffer.getInt();
     }
 
     @Override
-    public long readLong() throws IOException {
-        buffer.clear().limit(8);
-        readFully(buffer);
-        buffer.flip();
-        return buffer.getLong();
+    public synchronized long readLong() throws IOException {
+        readBuffer.clear().limit(8);
+        readFully(readBuffer);
+        readBuffer.flip();
+        return readBuffer.getLong();
     }
 
     @Override
@@ -156,19 +172,19 @@ public class DataByteChannel implements ByteChannel, DataInput, DataOutput {
     }
 
     @Override
-    public void writeByte(int v) throws IOException {
-        buffer.clear();
-        buffer.put((byte) v);
-        buffer.flip();
-        origin.write(buffer);
+    public synchronized void writeByte(int v) throws IOException {
+        writeBuffer.clear();
+        writeBuffer.put((byte) v);
+        writeBuffer.flip();
+        writeFully(writeBuffer);
     }
 
     @Override
-    public void writeShort(int v) throws IOException {
-        buffer.clear();
-        buffer.putShort((short) v);
-        buffer.flip();
-        origin.write(buffer);
+    public synchronized void writeShort(int v) throws IOException {
+        writeBuffer.clear();
+        writeBuffer.putShort((short) v);
+        writeBuffer.flip();
+        writeFully(writeBuffer);
     }
 
     @Override
@@ -177,19 +193,19 @@ public class DataByteChannel implements ByteChannel, DataInput, DataOutput {
     }
 
     @Override
-    public void writeInt(int v) throws IOException {
-        buffer.clear();
-        buffer.putInt(v);
-        buffer.flip();
-        origin.write(buffer);
+    public synchronized void writeInt(int v) throws IOException {
+        writeBuffer.clear();
+        writeBuffer.putInt(v);
+        writeBuffer.flip();
+        writeFully(writeBuffer);
     }
 
     @Override
-    public void writeLong(long v) throws IOException {
-        buffer.clear();
-        buffer.putLong(v);
-        buffer.flip();
-        origin.write(buffer);
+    public synchronized void writeLong(long v) throws IOException {
+        writeBuffer.clear();
+        writeBuffer.putLong(v);
+        writeBuffer.flip();
+        writeFully(writeBuffer);
     }
 
     @Override

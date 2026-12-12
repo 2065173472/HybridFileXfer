@@ -30,12 +30,34 @@ public abstract class HFXClient extends HFXService {
         this.homeDir = homeDir;
     }
 
+    /**
+     * 优化 Socket 参数。
+     * <p>{@code TCP_NODELAY}：每次数据块前都跟着几十字节的小包头（short/int/UTF/long），
+     * Nagle 会把这些小包攒起来等凑满 MSS，再叠加对端延迟 ACK，产生数十到数百毫秒的停顿；
+     * 多通道并发时停顿累积成「突然卡住」，严重时触发读超时被误判为断线。</p>
+     * <p>{@code SO_KEEPALIVE}：空闲时由系统探测死连接，而不是一直挂着。</p>
+     */
+    static void tuneSocket(SocketChannel ch) {
+        try {
+            ch.socket().setTcpNoDelay(true);
+        } catch (Exception e) {
+            System.err.println("setTcpNoDelay 失败: " + e);
+        }
+        try {
+            ch.socket().setKeepAlive(true);
+        } catch (Exception ignored) {
+            // 部分 Android 内核限制，忽略
+        }
+    }
+
     public boolean connect(ConnectServerCallback callback) throws IOException {
         try {
             //System.out.println("正在连接控制通道：" + serverControllerAddress);
             callback.onConnectingControlChannel(serverControllerAddress, serverPort);
-            ctChannel = new DataByteChannel(SocketChannel
-                    .open(new InetSocketAddress(serverControllerAddress,serverPort)));
+            SocketChannel ctSocket = SocketChannel
+                    .open(new InetSocketAddress(serverControllerAddress, serverPort));
+            tuneSocket(ctSocket);
+            ctChannel = new DataByteChannel(ctSocket);
 
             ctChannel.write(CLIENT_HEADER.getBytes(StandardCharsets.UTF_8));
             ctChannel.writeInt(VERSION_CODE);
@@ -97,6 +119,7 @@ public abstract class HFXClient extends HFXService {
                     socketChannel.bind(new InetSocketAddress(bindAddress, 0));
                     socketChannel.connect(new InetSocketAddress(inetAddress, serverPort));
                 }
+                tuneSocket(socketChannel);
                 connections.add(new TransferConnection(name, new DataByteChannel(socketChannel)));
             } catch (IOException e) {
                 callback.onConnectTransferChannelFailed(name,inetAddress, e);
