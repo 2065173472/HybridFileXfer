@@ -243,6 +243,13 @@ public abstract class HFXService {
         for (RemoteFile file : fileList) {
             totalBytes += file.getSize();
             CheckpointEntry entry = entries.get(file.getPath());
+            //目标已存在且应整体跳过：回传 completedBytes = totalSize，
+            //发送方 readToDeque 看到 alignedSkip >= length 会整文件不读不发，
+            //进度条直接计满，达成"双向跳过"（复用续传握手，无需新增协议消息）
+            if (shouldSkipExistingOnReceive(file.getPath(), file.getSize(), file.lastModified())) {
+                checkpoints.put(file.getPath(), file.getSize());
+                continue;
+            }
             //仅当目标文件在磁盘上依然有效（存在且长度 >= 检查点字节）时才启用续传；
             //无效（被删除/截断）则不带该检查点，发送方会全量重传
             if (entry != null && isCheckpointValid(file.getPath(), entry)) {
@@ -337,6 +344,12 @@ public abstract class HFXService {
      * @param entry        检查点条目
      */
     protected abstract boolean isCheckpointValid(String transferPath, CheckpointEntry entry);
+
+    /**
+     * 平台层：判定接收端目标文件「已存在且应整体跳过」。
+     * <p>命中时 receiveFiles 回传 completedBytes=totalSize，令发送方整文件不发，实现双向跳过。</p>
+     */
+    protected abstract boolean shouldSkipExistingOnReceive(String transferPath, long totalSize, long lastModified);
 
     /**
      * 平台层：计算本地文件的 MD5（小写十六进制）。

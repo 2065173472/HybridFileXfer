@@ -54,6 +54,33 @@ public class DroidWriteFileCall extends WriteFileCall {
     }
 
     @Override
+    protected long targetFileSize(String path) {
+        try {
+            // 注意：IOServiceImpl.getFileSize 直接返回 new File(path).length()，
+            // 对不存在的文件返回 0 而非 -1，必须先用 isFile 区分「不存在」，
+            // 否则源端 0 字节文件与「目标缺失」无法区分
+            if (!ioService.isFile(path)) {
+                return -1;
+            }
+            return ioService.getFileSize(path);
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    @Override
+    protected long targetFileMtime(String path) {
+        try {
+            if (!ioService.isFile(path)) {
+                return -1;
+            }
+            return ioService.getFileLastModified(path);
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    @Override
     protected void closeFile() throws Exception {
         //逐个关：任何一个失败都不能让后面的资源漏关（尤其 PFD，它才是跨进程 fd 的持有者）
         try {

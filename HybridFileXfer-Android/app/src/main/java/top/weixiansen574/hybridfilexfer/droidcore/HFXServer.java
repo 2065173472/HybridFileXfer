@@ -370,6 +370,21 @@ public class HFXServer extends HFXService {
     }
 
     @Override
+    protected boolean shouldSkipExistingOnReceive(String transferPath, long totalSize, long lastModified) {
+        try {
+            boolean exists = ioService.isFile(transferPath);
+            if (!exists) {
+                return false;
+            }
+            long size = ioService.getFileSize(transferPath);
+            long mtime = ioService.getFileLastModified(transferPath);
+            return WriteFileCall.decideSkipExisting(true, size, mtime, totalSize, lastModified);
+        } catch (RemoteException e) {
+            return false;
+        }
+    }
+
+    @Override
     protected boolean isCheckpointValid(String transferPath, CheckpointEntry entry) {
         try {
             //除长度外还要求「目标文件没有在检查点记录之后被改过」（见 CheckpointEntry.timestamp）：

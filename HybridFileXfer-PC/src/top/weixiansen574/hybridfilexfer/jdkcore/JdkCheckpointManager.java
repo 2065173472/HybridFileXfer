@@ -55,17 +55,84 @@ public class JdkCheckpointManager implements CheckpointManager {
         writeToDisk();
     }
 
+    /**
+     * 匹配策略。默认 {@link Policy#LENIENT}。
+     * <p>原始实现是「totalSize 与 lastModified 都必须严格相等」，只要 mtime 差一个毫秒
+     * 整条检查点就被丢弃且没有任何提示，表现为「续传没反应、从头重传」。</p>
+     */
+    public enum Policy {
+        /** 原版行为：totalSize + lastModified 都严格相等 */
+        STRICT,
+        /** 默认：只要求 totalSize 相等；lastModified 不同时放行并告警 */
+        LENIENT,
+        /** 最宽松：连 peerId 都不要求一致（对端标识变化时仍可命中） */
+        AGGRESSIVE
+    }
+
+    /** 当前匹配策略，可由命令行覆盖 */
+    public static volatile Policy policy = Policy.LENIENT;
+
+    /** 是否打印检查点匹配细节（-v / --verbose-checkpoint 开启） */
+    public static volatile boolean verbose = false;
+
     @Override
     public synchronized Map<String, CheckpointEntry> loadCheckpoints(List<RemoteFile> files, String peerId) {
+        final Policy p = policy;
         Map<String, CheckpointEntry> result = new HashMap<>();
         for (RemoteFile file : files) {
             if (file.isDirectory()) {
                 continue;
             }
-            CheckpointEntry entry = entries.get(key(file.getPath(), peerId));
-            if (entry != null && entry.totalSize == file.getSize() && entry.lastModified == file.lastModified()) {
-                result.put(file.getPath(), entry);
+            String path = file.getPath();
+
+            // 1. 先按 (path, peerId) 精确查
+            CheckpointEntry entry = entries.get(key(path, peerId));
+
+            // 2. 对端标识变了（重装 App、设备名变更、换了端口转发来源）时兜底：
+            //    在 AGGRESSIVE 模式下跨 peerId 找，仍受 totalSize 约束
+            if (entry == null && p == Policy.AGGRESSIVE) {
+                for (CheckpointEntry candidate : entries.values()) {
+                    if (candidate.filePath.equals(path)) {
+                        entry = candidate;
+                        break;
+                    }
+                }
             }
+
+            if (entry == null) {
+                continue;
+            }
+
+            // 3. 总大小必须一致：源文件被改写过，长度变了，续传位置一定不对
+            if (entry.totalSize != file.getSize()) {
+                if (verbose) {
+                    System.out.println("[checkpoint] 丢弃（大小已变）: " + path
+                            + " 记录=" + entry.totalSize + " 当前=" + file.getSize());
+                }
+                continue;
+            }
+
+            // 4. mtime 校验：严格模式下不等即作废；LENIENT 放行但告警
+            if (entry.lastModified != file.lastModified()) {
+                if (p == Policy.STRICT) {
+                    if (verbose) {
+                        System.out.println("[checkpoint] 丢弃（mtime 已变，STRICT）: " + path
+                                + " 记录=" + entry.lastModified + " 当前=" + file.lastModified());
+                    }
+                    continue;
+                }
+                if (verbose) {
+                    System.out.println("[checkpoint] mtime 不一致但按策略放行: " + path
+                            + " 记录=" + entry.lastModified + " 当前=" + file.lastModified()
+                            + " 续传位置=" + entry.completedBytes);
+                }
+            }
+
+            result.put(path, entry);
+        }
+        if (verbose) {
+            System.out.println("[checkpoint] 命中 " + result.size() + "/" + files.size()
+                    + " 个文件，策略=" + p + "，对端=" + peerId);
         }
         return result;
     }
@@ -92,6 +159,16 @@ public class JdkCheckpointManager implements CheckpointManager {
         if (changed) {
             writeToDisk();
         }
+    }
+
+    /** 当前内存中保存的检查点条数，用于 --clear-checkpoints 报告与排障 */
+    public synchronized int countCheckpoints() {
+        return entries.size();
+    }
+
+    /** 检查点文件路径，便于排障时直接查看 */
+    public File getCheckpointFile() {
+        return file;
     }
 
     private void loadFromDisk() {

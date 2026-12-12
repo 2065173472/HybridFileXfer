@@ -120,6 +120,28 @@ public class JdkHFXClient extends HFXClient {
     }
 
     @Override
+    protected boolean shouldSkipExistingOnReceive(String transferPath, long totalSize, long lastModified) {
+        File f = new File(transferPath);
+        if (!f.isFile()) {
+            return false;   // 目标不存在，正常传输
+        }
+        final WriteFileCall.ExistsPolicy p = WriteFileCall.existsPolicy;
+        if (p == WriteFileCall.ExistsPolicy.OVERWRITE) {
+            return false;
+        }
+        long size = f.length();
+        long mtime = f.lastModified();
+        boolean skip = WriteFileCall.decideSkipExisting(true, size, mtime, totalSize, lastModified);
+        if (WriteFileCall.verboseExists || skip) {
+            System.out.println("[exists] " + (skip ? "★跳过" : "不跳过") + " " + transferPath
+                    + " | 策略=" + p
+                    + " | 目标大小=" + size + " 源大小=" + totalSize
+                    + " | 目标mtime=" + mtime + " 源mtime=" + lastModified);
+        }
+        return skip;
+    }
+
+    @Override
     protected boolean isCheckpointValid(String transferPath, CheckpointEntry entry) {
         File file = new File(transferPath);
         //除了长度，还要挡住「目标文件在检查点记录之后被外部替换过」：

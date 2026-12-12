@@ -47,6 +47,18 @@ public class JdkWriteFileCall extends WriteFileCall {
     }
 
     @Override
+    protected long targetFileSize(String path) {
+        File f = new File(path);
+        return f.isFile() ? f.length() : -1;
+    }
+
+    @Override
+    protected long targetFileMtime(String path) {
+        File f = new File(path);
+        return f.isFile() ? f.lastModified() : -1;
+    }
+
+    @Override
     protected void closeFile() throws Exception {
         channel.close();
         file.close();

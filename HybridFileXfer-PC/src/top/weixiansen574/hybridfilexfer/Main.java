@@ -23,6 +23,16 @@ import java.util.Map;
 public class Main {
     /** -x/--checksum：无值开关，请求服务端在传输完成后执行 MD5 文件校验（结果由服务端回传） */
     private static final String ARG_CHECKSUM = "-x";
+    /** --resume-policy=strict|lenient|aggressive：断点续传匹配严格度 */
+    private static final String ARG_RESUME_POLICY = "-rp";
+    /** --verbose-checkpoint：打印检查点匹配细节 */
+    private static final String ARG_VERBOSE_CKPT = "-vc";
+    /** --clear-checkpoints：清空本机全部检查点后退出 */
+    private static final String ARG_CLEAR_CKPT = "-cc";
+    /** --on-exists=skip|skip-any|overwrite|strict：目标已存在时的处理策略 */
+    private static final String ARG_ON_EXISTS = "-oe";
+    /** --verbose-exists：打印「目标已存在」判定细节 */
+    private static final String ARG_VERBOSE_EXISTS = "-ve";
 
     private static final ConnectServerCallback connectServerCallback = new ConnectServerCallback() {
         @Override
@@ -187,14 +197,34 @@ public class Main {
         }
     };
 
+    /** 本补丁的构建标识，用于一眼确认是否已替换成 DaJi 版本 */
+    public static final String DAJI_BUILD_ID = "DaJi-2026.12.12-B";
+
+    /** 每次启动都打印的版本横幅，避免与旧 jar 混淆 */
+    private static void printBuildBanner() {
+        System.out.println("==============================================");
+        System.out.println("  " + Strings.get("version"));
+        System.out.println("  BUILD  : " + DAJI_BUILD_ID);
+        System.out.println("  " + Strings.get("banner_features"));
+        System.out.println("  " + Strings.get("banner_params"));
+        System.out.println("==============================================");
+    }
+
     /**主函数*/
     public static void main(String[] args) throws Exception {
         Map<String, String> paramMap = new HashMap<>();
         parseArguments(paramMap, args);
 
+        //除 -h/-v 之外的任何启动都打印横幅，确保看得出用的是哪个 jar
+        if (!paramMap.containsKey("-h") && !paramMap.containsKey("-v")) {
+            printBuildBanner();
+        }
+
         // 打印版本号
         if (paramMap.containsKey("-v")) {
             Strings.printf("version");
+            System.out.println("  BUILD  : " + DAJI_BUILD_ID);
+            System.out.println("  FEATURES: on-exists=skip | resume-policy=lenient | verbose 开关可用");
             return;
         }
 
@@ -202,6 +232,74 @@ public class Main {
         if (paramMap.containsKey("-h") || paramMap.isEmpty()) {
             Strings.printf("help_pages");
             return;
+        }
+
+        // --clear-checkpoints：清空本机全部检查点后退出（不需要连接手机）
+        if (paramMap.containsKey(ARG_CLEAR_CKPT)) {
+            top.weixiansen574.hybridfilexfer.jdkcore.JdkCheckpointManager ckptMgr =
+                    new top.weixiansen574.hybridfilexfer.jdkcore.JdkCheckpointManager();
+            java.io.File ckptFile = new java.io.File(
+                    new java.io.File(System.getProperty("user.home"), ".hybridfilexfer"),
+                    "checkpoints.json");
+            int before = ckptMgr.countCheckpoints();
+            if (ckptFile.exists() && !ckptFile.delete()) {
+                System.out.println("无法删除检查点文件：" + ckptFile.getAbsolutePath());
+                return;
+            }
+            System.out.println("已清空检查点 " + before + " 条，文件：" + ckptFile.getAbsolutePath());
+            return;
+        }
+
+        // --resume-policy / --verbose-checkpoint 在连接前生效
+        String policyArg0 = paramMap.get(ARG_RESUME_POLICY);
+        if (policyArg0 != null) {
+            try {
+                top.weixiansen574.hybridfilexfer.jdkcore.JdkCheckpointManager.policy =
+                        top.weixiansen574.hybridfilexfer.jdkcore.JdkCheckpointManager.Policy
+                                .valueOf(policyArg0.trim().toUpperCase());
+            } catch (IllegalArgumentException e) {
+                System.out.println("无效的 --resume-policy 值：" + policyArg0
+                        + "（可选：strict / lenient / aggressive），已使用默认 lenient");
+            }
+        }
+        if (paramMap.containsKey(ARG_VERBOSE_CKPT)) {
+            top.weixiansen574.hybridfilexfer.jdkcore.JdkCheckpointManager.verbose = true;
+            System.out.println("[checkpoint] 详细输出已开启，策略="
+                    + top.weixiansen574.hybridfilexfer.jdkcore.JdkCheckpointManager.policy);
+        }
+
+        // --on-exists：目标已存在时的处理策略
+        String onExists = paramMap.get(ARG_ON_EXISTS);
+        if (onExists != null) {
+            switch (onExists.trim().toLowerCase()) {
+                case "skip":
+                case "same-size":
+                    top.weixiansen574.hybridfilexfer.core.WriteFileCall.existsPolicy =
+                            top.weixiansen574.hybridfilexfer.core.WriteFileCall.ExistsPolicy.SKIP_SAME_SIZE;
+                    break;
+                case "skip-any":
+                case "always":
+                    top.weixiansen574.hybridfilexfer.core.WriteFileCall.existsPolicy =
+                            top.weixiansen574.hybridfilexfer.core.WriteFileCall.ExistsPolicy.SKIP_ALWAYS;
+                    break;
+                case "strict":
+                case "same-size-mtime":
+                    top.weixiansen574.hybridfilexfer.core.WriteFileCall.existsPolicy =
+                            top.weixiansen574.hybridfilexfer.core.WriteFileCall.ExistsPolicy.SKIP_SAME_SIZE_MTIME;
+                    break;
+                case "overwrite":
+                    top.weixiansen574.hybridfilexfer.core.WriteFileCall.existsPolicy =
+                            top.weixiansen574.hybridfilexfer.core.WriteFileCall.ExistsPolicy.OVERWRITE;
+                    break;
+                default:
+                    System.out.println("无效的 --on-exists 值：" + onExists
+                            + "（可选：skip / skip-any / strict / overwrite），已使用默认 skip");
+            }
+        }
+        if (paramMap.containsKey(ARG_VERBOSE_EXISTS)) {
+            top.weixiansen574.hybridfilexfer.core.WriteFileCall.verboseExists = true;
+            System.out.println("[exists] 判定细节已开启，策略="
+                    + top.weixiansen574.hybridfilexfer.core.WriteFileCall.existsPolicy);
         }
 
         // 解析命令行参数
@@ -237,6 +335,24 @@ public class Main {
         JdkHFXClient hfxClient = new JdkHFXClient(serverAddress, 5740, homeDir);
         //-x/--checksum：告知服务端本轮传输后执行 MD5 校验（服务端发起、本端应答并收结果）
         hfxClient.requestChecksumOnTransfer = paramMap.containsKey(ARG_CHECKSUM);
+        //--resume-policy：断点续传匹配严格度（strict / lenient / aggressive）
+        String policyArg = paramMap.get(ARG_RESUME_POLICY);
+        if (policyArg != null) {
+            try {
+                top.weixiansen574.hybridfilexfer.jdkcore.JdkCheckpointManager.policy =
+                        top.weixiansen574.hybridfilexfer.jdkcore.JdkCheckpointManager.Policy
+                                .valueOf(policyArg.trim().toUpperCase());
+            } catch (IllegalArgumentException e) {
+                System.out.println("无效的 --resume-policy 值：" + policyArg
+                        + "（可选：strict / lenient / aggressive），已使用默认 lenient");
+            }
+        }
+        //--verbose-checkpoint：打印检查点匹配细节
+        if (paramMap.containsKey(ARG_VERBOSE_CKPT)) {
+            top.weixiansen574.hybridfilexfer.jdkcore.JdkCheckpointManager.verbose = true;
+            System.out.println("[checkpoint] 详细输出已开启，策略=" 
+                    + top.weixiansen574.hybridfilexfer.jdkcore.JdkCheckpointManager.policy);
+        }
         if (hfxClient.connect(connectServerCallback)) {
             hfxClient.start(clientCallBack);
         }
@@ -258,7 +374,10 @@ public class Main {
                 String value = null;
                 String key = arg;
                 //无值开关：不能把下一个参数当作它的值吞掉
-                boolean flagOnly = arg.equals(ARG_CHECKSUM) || arg.equals("--checksum");
+                boolean flagOnly = arg.equals(ARG_CHECKSUM) || arg.equals("--checksum")
+                        || arg.equals(ARG_VERBOSE_CKPT) || arg.equals("--verbose-checkpoint")
+                        || arg.equals(ARG_CLEAR_CKPT) || arg.equals("--clear-checkpoints")
+                        || arg.equals(ARG_VERBOSE_EXISTS) || arg.equals("--verbose-exists");
 
                 // 有等号拆为键值对
                 if (arg.contains("=")) {
@@ -282,12 +401,22 @@ public class Main {
                     case "--help":          key = "-h"; break;
                     case "--version":       key = "-v"; break;
                     case "--checksum":      key = ARG_CHECKSUM; break;
+                    case "--resume-policy": key = ARG_RESUME_POLICY; break;
+                    case "--verbose-checkpoint": key = ARG_VERBOSE_CKPT; break;
+                    case "--clear-checkpoints":  key = ARG_CLEAR_CKPT; break;
+                    case "--on-exists":      key = ARG_ON_EXISTS; break;
+                    case "--verbose-exists": key = ARG_VERBOSE_EXISTS; break;
                     case "-c":
                     case "-s":
                     case "-d":
                     case "-h":
                     case "-v":
                     case ARG_CHECKSUM:
+                    case ARG_RESUME_POLICY:
+                    case ARG_VERBOSE_CKPT:
+                    case ARG_CLEAR_CKPT:
+                    case ARG_ON_EXISTS:
+                    case ARG_VERBOSE_EXISTS:
                         break;
                     default: // 非法参数处理
                         if (arg.startsWith("-")) {

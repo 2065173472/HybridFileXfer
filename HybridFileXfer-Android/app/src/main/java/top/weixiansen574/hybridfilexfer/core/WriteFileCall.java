@@ -75,6 +75,10 @@ public abstract class WriteFileCall implements Callable<Void>, ProgressSource {
         boolean pendingSave;
         /** 该文件已完整落盘且检查点已清除 */
         boolean checkpointCleared;
+        /** 是否已完成「目标已存在」的一次性判定 */
+        boolean decided;
+        /** 本次传输跳过不写（目标已存在且符合跳过条件） */
+        boolean skipped;
 
         FileState(long totalSize, long lastModified) {
             this.totalSize = totalSize;
@@ -107,6 +111,24 @@ public abstract class WriteFileCall implements Callable<Void>, ProgressSource {
                 //创建文件的父目录，如果不存在，保证后续文件能够创建
                 createParentDirIfNotExists(block.path);
                 FileState state = stateOf(block);
+
+                //目标已存在时的处理策略：跳过 / 覆盖 / 续传（必须在打开文件之前判定，
+                //否则 createAndOpenFile 的 "rw" 模式会把已有文件的 mtime 改掉）
+                if (!state.decided) {
+                    state.decided = true;
+                    if (shouldSkipExisting(block)) {
+                        state.skipped = true;
+                        //整个文件不再落盘，把进度一次性补齐，进度条才不会停在 0
+                        completedBytes.addAndGet(block.totalSize);
+                        //清掉可能残留的检查点，避免下次拿旧位置续到已完整的文件上
+                        checkpointManager.clearCheckpoint(block.path, peerId);
+                    }
+                }
+                if (state.skipped) {
+                    buffers.add(block.data);
+                    block = takeBlock();
+                    continue;
+                }
 
                 if (!block.path.equals(openPath)) {
                     if (channel != null) {
@@ -201,6 +223,115 @@ public abstract class WriteFileCall implements Callable<Void>, ProgressSource {
             fileStates.put(block.path, state);
         }
         return state;
+    }
+
+    /**
+     * 目标文件已存在时的处理策略。
+     * <p>默认 {@link #SKIP_SAME_SIZE}：目标已存在且大小与源一致就跳过不传。
+     * 大小不一致（半截文件）时继续走续传流程，不会被误跳过。</p>
+     */
+    public enum ExistsPolicy {
+        /** 总是覆盖：不论目标是否存在都重新传输（原版行为，最保守） */
+        OVERWRITE,
+        /** 目标存在且大小一致 → 跳过；大小不一致 → 续传或重传（默认） */
+        SKIP_SAME_SIZE,
+        /** 目标存在即跳过，不看大小（最快，半截文件也会被当成已完成） */
+        SKIP_ALWAYS,
+        /** 目标存在且大小与 mtime 都一致 → 跳过（最严格） */
+        SKIP_SAME_SIZE_MTIME
+    }
+
+    /** 当前存在性策略，可由命令行覆盖 */
+    public static volatile ExistsPolicy existsPolicy = ExistsPolicy.SKIP_SAME_SIZE;
+
+    /**
+     * 共享的存在性判定：根据 existsPolicy 决定「目标已存在且应跳过」。
+     * <p>由 {@code WriteFileCall.shouldSkipExisting}（接收方落盘前）与
+     * {@code HFXService.shouldSkipExistingOnReceive}（接收方回传检查点）共用，
+     * 两端实现类也复用它，保证 PC / Android、接收落盘 / 握手回传四处的判定口径一致。</p>
+     *
+     * @param targetExists 目标文件是否存在
+     * @param targetSize   目标文件当前大小（不存在时无意义）
+     * @param targetMtime  目标文件当前 mtime（不存在时无意义）
+     * @param sourceSize   源文件总大小
+     * @param sourceMtime  源文件 lastModified
+     */
+    public static boolean decideSkipExisting(boolean targetExists,
+                                             long targetSize, long targetMtime,
+                                             long sourceSize, long sourceMtime) {
+        final ExistsPolicy p = existsPolicy;
+        if (!targetExists || p == ExistsPolicy.OVERWRITE) {
+            return false;
+        }
+        switch (p) {
+            case SKIP_ALWAYS:
+                return true;
+            case SKIP_SAME_SIZE_MTIME:
+                return targetSize == sourceSize && targetMtime == sourceMtime;
+            case SKIP_SAME_SIZE:
+            default:
+                return targetSize == sourceSize;
+        }
+    }
+
+    /** 是否打印跳过/存在的判定细节 */
+    public static volatile boolean verboseExists = false;
+
+    /** 平台层：目标文件当前大小；不存在返回 -1 */
+    protected abstract long targetFileSize(String path);
+
+    /** 平台层：目标文件最后修改时间；不存在返回 -1 */
+    protected abstract long targetFileMtime(String path);
+
+    /**
+     * 判定目标已存在的文件是否应当整体跳过。
+     * <p>只在每个文件首次出现时调用一次。跳过的文件不再写入磁盘，
+     * 也不会修改其 mtime——打开文件前判定，因此不会被 "rw" 模式提前改动。</p>
+     */
+    /** 诊断计数：是否为每个文件打印一次判定过程（前 N 次始终打印，便于确认代码真的执行到） */
+    private static final java.util.concurrent.atomic.AtomicInteger DIAG_PRINTED =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final int DIAG_MAX = 20;
+
+    private boolean shouldSkipExisting(FileBlock block) {
+        final ExistsPolicy p = existsPolicy;
+        //无条件诊断：前 20 个文件的判定过程一定打印，用来确认本方法是否被执行
+        boolean diag = verboseExists || DIAG_PRINTED.get() < DIAG_MAX;
+        if (p == ExistsPolicy.OVERWRITE) {
+            if (diag) {
+                DIAG_PRINTED.incrementAndGet();
+                System.out.println("[exists-DIAG] 策略=OVERWRITE，不跳过 " + block.path);
+            }
+            return false;
+        }
+        long size = targetFileSize(block.path);
+        if (size < 0) {
+            return false;   // 目标不存在，正常传输
+        }
+        long mtime = targetFileMtime(block.path);
+
+        boolean skip;
+        switch (p) {
+            case SKIP_ALWAYS:
+                skip = true;
+                break;
+            case SKIP_SAME_SIZE_MTIME:
+                skip = size == block.totalSize && mtime == block.lastModified;
+                break;
+            case SKIP_SAME_SIZE:
+            default:
+                skip = size == block.totalSize;
+                break;
+        }
+
+        if (diag) {
+            DIAG_PRINTED.incrementAndGet();
+            System.out.println("[exists-DIAG] " + (skip ? "★跳过" : "不跳过") + " " + block.path
+                    + " | 策略=" + p
+                    + " | 目标大小=" + size + " 源大小=" + block.totalSize
+                    + " | 目标mtime=" + mtime + " 源mtime=" + block.lastModified);
+        }
+        return skip;
     }
 
     /**

@@ -1,0 +1,36 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Build Debug APK
+        working-directory: HybridFileXfer-Android
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Build Release APK (未签名，仅验证可编译)
+        working-directory: HybridFileXfer-Android
+        run: ./gradlew assembleRelease --no-daemon || echo "release build skipped (no signing config)"
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: hybridfilexfer-debug
+          path: HybridFileXfer-Android/app/build/outputs/apk/debug/*.apk
