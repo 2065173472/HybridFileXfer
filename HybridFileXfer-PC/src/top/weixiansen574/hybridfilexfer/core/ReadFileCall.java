@@ -29,6 +29,8 @@ public abstract class ReadFileCall implements Callable<Void>, ProgressSource {
     private final Map<String, Long> checkpoints;
     private final AtomicLong completedBytes = new AtomicLong(0);
     private int fileIndex = -1;
+    /** 仍在工作的发送通道数：某条通道断开只递减，归零才中断整个传输 */
+    private final java.util.concurrent.atomic.AtomicInteger activeChannels;
     /** 待发队列的缓冲块是否已回收（{@link #recycleAllBuffer()} 的幂等标记，多通道同时断开会被调多次） */
     private boolean buffersRecycled = false;
     /** 递归展开后的完整待传清单（含子目录内容）。由 HFXService 在握手前设置，避免重复遍历文件系统 */
@@ -47,6 +49,7 @@ public abstract class ReadFileCall implements Callable<Void>, ProgressSource {
         this.remoteDir = remoteDir;
         this.operateThreadCount = operateThreadCount;
         this.checkpoints = checkpoints;
+        this.activeChannels = new java.util.concurrent.atomic.AtomicInteger(operateThreadCount);
     }
 
     @Override
@@ -225,12 +228,39 @@ public abstract class ReadFileCall implements Callable<Void>, ProgressSource {
         }
     }
 
-    //当其中任意一条通道断开时
-    public void shutdownByConnectionBreak() {
+    /**
+     * 单条通道断开。
+     * <p>原实现是「一断全断」：任意通道异常就向队列塞崩溃数量的 INTERRUPT，所有通道一起停。
+     * 现在改为按存活通道计数——只有最后一条通道也断了，才真正中断整个传输；
+     * 否则剩余通道继续消费队列，传输照常完成（多通道冗余）。</p>
+     *
+     * @return true 表示已无可工作的通道，调用方应终止整个传输；false 表示还有其他通道在跑
+     */
+    public boolean onChannelBroken() {
+        int remaining = activeChannels.decrementAndGet();
+        if (remaining > 0) {
+            //还有其他通道：只回收这一条已取走但未归还的缓冲，队列继续供给
+            return false;
+        }
+        //最后一条通道也断了：回收队列并通知剩余线程退出
         recycleAllBuffer();
-        for (int i = 0; i < operateThreadCount - 1; i++) {
+        for (int i = 0; i < operateThreadCount; i++) {
             deque.addFirst(INTERRUPT);
         }
+        return true;
+    }
+
+    /**
+     * 保留旧入口以兼容既有调用点：等价于「这条通道断开」，
+     * 但不再无条件中断全体，而是按存活计数判断。
+     */
+    public void shutdownByConnectionBreak() {
+        onChannelBroken();
+    }
+
+    /** 当前仍在工作的通道数 */
+    public int getActiveChannels() {
+        return activeChannels.get();
     }
 
     /**

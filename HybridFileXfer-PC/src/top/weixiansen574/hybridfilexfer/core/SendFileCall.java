@@ -77,9 +77,16 @@ public class SendFileCall implements Callable<Void> {
                 //回收文件分块的ByteBuffer，否则导致这个Buffer免费了
                 readFileCall.recycleBuffer(fileBlock.data);
             }
-            readFileCall.shutdownByConnectionBreak();
-            callback.onChannelError(connection.iName,TransferFileCallback.ERROR_TYPE_EXCEPTION, e.toString());
-            throw e;
+            //单通道断开：只退出这条通道，剩余通道继续消费队列完成传输。
+            //只有最后一条通道也断了，onChannelBroken() 才返回 true 并中断全体。
+            boolean allBroken = readFileCall.onChannelBroken();
+            callback.onChannelError(connection.iName, TransferFileCallback.ERROR_TYPE_INTERRUPT, e.toString());
+            if (allBroken) {
+                //已无可用通道，通知上层本次传输失败
+                throw e;
+            }
+            //还有通道在跑：本线程安静退出，不向上抛（否则 sendFiles 会判定整单失败）
+            return null;
         }
         return null;
     }

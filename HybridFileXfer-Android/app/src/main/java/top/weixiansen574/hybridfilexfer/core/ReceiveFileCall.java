@@ -79,7 +79,7 @@ public class ReceiveFileCall implements Callable<Void> {
                         return null;
                     case TransferIdentifiers.END_OF_INTERRUPTED:
                         //System.out.println("传输通道：" + iName + " 已中断，因其他通道断开");
-                        writeFileCall.cancel();
+                        writeFileCall.finishChannel(tIndex);
                         callback.onChannelError(iName,
                                 TransferFileCallback.ERROR_TYPE_INTERRUPT,null);
                         return null;
@@ -98,10 +98,14 @@ public class ReceiveFileCall implements Callable<Void> {
                 }
             }
         } catch (IOException e){
+            //单通道断开：把这条通道标记为结束，让写线程在「所有通道都结束」时才收尾。
+            //原实现直接 throw e 会把异常抛给主控，主控据此判定整单失败——
+            //于是 USB 一断 WiFi 也白连，多通道冗余完全失效。
             writeFileCall.finishChannel(tIndex);
             callback.onChannelError(iName,
                     TransferFileCallback.ERROR_TYPE_EXCEPTION,e.toString());
-            throw e;
+            //其余通道仍在接收时静默退出；全部通道结束时写线程会把剩余块落完并正常收尾
+            return null;
         }
     }
 }
